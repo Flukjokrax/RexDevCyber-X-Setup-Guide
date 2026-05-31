@@ -1,0 +1,6 @@
+{
+  "name": "RexDevCyber X Setup Guide",
+  "description": "An interactive project setup, localization, and Firebase deployment guide for RexDevCyber X featuring config generators, checklists, and commands.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
