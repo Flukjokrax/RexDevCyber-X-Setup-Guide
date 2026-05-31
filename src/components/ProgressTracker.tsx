@@ -1,7 +1,26 @@
 import React, { useState, useEffect } from 'react';
 import { TranslationSet } from '../types';
-import { CheckCircle2, Circle, Trophy, Star, CheckSquare, Square, Download, Upload } from 'lucide-react';
+import { 
+  CheckCircle2, 
+  Circle, 
+  Trophy, 
+  Star, 
+  Download, 
+  Upload, 
+  Database, 
+  RefreshCw, 
+  FileSpreadsheet, 
+  Link2, 
+  Loader2, 
+  LogOut 
+} from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { initAuth, googleSignIn, logout } from '../lib/firebaseAuth';
+import { 
+  createProgressSpreadsheet, 
+  syncProgressToSpreadsheet, 
+  pullProgressFromSpreadsheet 
+} from '../lib/sheetsService';
 
 interface ProgressTrackerProps {
   t: TranslationSet;
@@ -40,11 +59,26 @@ export default function ProgressTracker({ t }: ProgressTrackerProps) {
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccess, setImportSuccess] = useState<boolean>(false);
 
+  // Google Sheets integration state
+  const [user, setUser] = useState<any>(null);
+  const [token, setToken] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [spreadsheetId, setSpreadsheetId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('rexdevcyber_google_sheet_id') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [sheetsError, setSheetsError] = useState<string | null>(null);
+  const [sheetsSuccess, setSheetsSuccess] = useState<string | null>(null);
+
   useEffect(() => {
     localStorage.setItem('rexdevcyber_progress_checklist', JSON.stringify(completedItems));
   }, [completedItems]);
 
-  // Handle auto-clear feedback alerts
+  // Handle auto-clear feedback alerts for JSON imports
   useEffect(() => {
     if (importSuccess || importError) {
       const timer = setTimeout(() => {
@@ -54,6 +88,34 @@ export default function ProgressTracker({ t }: ProgressTrackerProps) {
       return () => clearTimeout(timer);
     }
   }, [importSuccess, importError]);
+
+  // Handle auto-clear feedback alerts for Google Sheets
+  useEffect(() => {
+    if (sheetsSuccess || sheetsError) {
+      const timer = setTimeout(() => {
+        setSheetsSuccess(null);
+        setSheetsError(null);
+      }, 6000);
+      return () => clearTimeout(timer);
+    }
+  }, [sheetsSuccess, sheetsError]);
+
+  // Listen to Firebase auth state & Google access token
+  useEffect(() => {
+    const unsubscribe = initAuth(
+      (currentUser, currentToken) => {
+        setUser(currentUser);
+        setToken(currentToken);
+        setAuthLoading(false);
+      },
+      () => {
+        setUser(null);
+        setToken(null);
+        setAuthLoading(false);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
 
   const toggleItem = (id: string) => {
     setCompletedItems(prev =>
@@ -66,11 +128,14 @@ export default function ProgressTracker({ t }: ProgressTrackerProps) {
       setCompletedItems([]);
       setImportError(null);
       setImportSuccess(false);
+      setSheetsError(null);
+      setSheetsSuccess(null);
     }
   };
 
   const isEn = t.startBtn === 'Get Started';
 
+  // Handle direct local JSON exports
   const handleExport = () => {
     try {
       const dataStr = JSON.stringify({
@@ -94,6 +159,7 @@ export default function ProgressTracker({ t }: ProgressTrackerProps) {
     }
   };
 
+  // Handle direct local JSON import
   const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -105,7 +171,6 @@ export default function ProgressTracker({ t }: ProgressTrackerProps) {
         const parsed = JSON.parse(content);
 
         if (parsed && typeof parsed === 'object' && parsed.app === 'rexdevcyber_progress' && Array.isArray(parsed.completedItems)) {
-          // Validate that imported items match valid ids from our checklist
           const validIds = checklistItems.map(item => item.id);
           const validatedItems = parsed.completedItems.filter((id: any) => typeof id === 'string' && validIds.includes(id));
 
@@ -116,7 +181,7 @@ export default function ProgressTracker({ t }: ProgressTrackerProps) {
           setImportError(
             isEn 
               ? 'Invalid backup file format.' 
-              : 'รูปแบบไฟล์สำรองระบบไม่ถูกต้อง ไม่สามารกู้คืนได้'
+              : 'รูปแบบไฟล์สำรองระบบไม่ถูกต้อง ไม่สามารถกู้คืนได้'
           );
           setImportSuccess(false);
         }
@@ -128,10 +193,131 @@ export default function ProgressTracker({ t }: ProgressTrackerProps) {
         );
         setImportSuccess(false);
       }
-      // Reset input element value to allow subsequent imports of same file if wanted
       e.target.value = '';
     };
     reader.readAsText(file);
+  };
+
+  // Google Sheets Action: Sign In
+  const handleGoogleSignIn = async () => {
+    try {
+      setSheetsError(null);
+      setSheetsSuccess(null);
+      const res = await googleSignIn();
+      if (res) {
+        setUser(res.user);
+        setToken(res.accessToken);
+        setSheetsSuccess(isEn ? 'Signed in successfully via Google!' : 'ลงชื่อใช้งานบัญชี Google สําเร็จ!');
+      }
+    } catch (err: any) {
+      setSheetsError(err.message || 'Failed to authenticate with Google Sheets.');
+    }
+  };
+
+  // Google Sheets Action: Sign Out
+  const handleGoogleSignOut = async () => {
+    try {
+      await logout();
+      setUser(null);
+      setToken(null);
+      setSheetsSuccess(isEn ? 'Logged out successfully.' : 'ออกจากระบบกู้คืนแล้ว');
+    } catch (err: any) {
+      console.error('Sign-out error:', err);
+    }
+  };
+
+  // Handle sheet ID edit change
+  const handleSheetIdChange = (idVal: string) => {
+    setSpreadsheetId(idVal);
+    localStorage.setItem('rexdevcyber_google_sheet_id', idVal);
+  };
+
+  // Google Sheets Action: Create New Spreadsheet and Sync instantly
+  const handleCreateAndSync = async () => {
+    if (!token) return;
+    setIsSyncing(true);
+    setSheetsError(null);
+    setSheetsSuccess(null);
+    try {
+      const result = await createProgressSpreadsheet(token, 'RexDevCyber Setup Progress Tracker');
+      handleSheetIdChange(result.id);
+      
+      // Perform immediate sync write
+      await syncProgressToSpreadsheet(token, result.id, completedItems, checklistItems);
+
+      setSheetsSuccess(
+        isEn
+          ? `Successfully created Spreadsheet and synced progress completed!`
+          : `สร้างไฟล์สเปรดชีต Google Sheets ใหม่และอัปเดตผลงานประสานความก้าวหน้าแล้ว!`
+      );
+    } catch (err: any) {
+      setSheetsError(err.message || 'Failed to create and sync Google Sheet.');
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  // Google Sheets Action: Push progress to spreadsheet
+  const handleSyncToSheet = async () => {
+    if (!token) return;
+    if (!spreadsheetId.trim()) {
+      setSheetsError(isEn ? 'Please set/enter a valid Spreadsheet ID first.' : 'กรุณาระบุไอดีของสเปรดชีตสิทธิบัตรก่อนทำการประสานข้อมูล');
+      return;
+    }
+
+    const confirmed = window.confirm(
+      isEn 
+        ? "Override Spreadsheet? This action will overwrite cell values in the 'Progress' range with your current local checklist state." 
+        : "เขียนทับสเปรดชีต? การกระทำนี้จะเขียนข้อมูลทับในแถบช่วง 'Progress' ด้วยระดับงานปัจจุบันบนหน้าเว็บนี้"
+    );
+    if (!confirmed) return;
+
+    setIsSyncing(true);
+    setSheetsError(null);
+    setSheetsSuccess(null);
+    try {
+      await syncProgressToSpreadsheet(token, spreadsheetId.trim(), completedItems, checklistItems);
+      setSheetsSuccess(
+        isEn 
+          ? 'Successfully updated Google Sheet cells!' 
+          : 'ปรับปรุงความก้าวหน้าลงบนเซลล์สเปรดชีต Google Sheets สำเร็จแล้ว!'
+      );
+    } catch (err: any) {
+      setSheetsError(err.message || 'Failed writing data into target Google Sheet.');
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  // Google Sheets Action: Pull progress from spreadsheet
+  const handlePullFromSheet = async () => {
+    if (!token) return;
+    if (!spreadsheetId.trim()) {
+      setSheetsError(isEn ? 'Please set/enter a valid Spreadsheet ID first.' : 'กรุณาระบุไอดีของไฟล์สเปรดชีตก่อนกู้คืนค่า');
+      return;
+    }
+
+    setIsSyncing(true);
+    setSheetsError(null);
+    setSheetsSuccess(null);
+    try {
+      const pulledCompleted = await pullProgressFromSpreadsheet(token, spreadsheetId.trim());
+      
+      // Filter out invalid IDs to prevent corruption
+      const validIds = checklistItems.map(item => item.id);
+      const validated = pulledCompleted.filter(id => validIds.includes(id));
+
+      setCompletedItems(validated);
+      setSheetsSuccess(
+        isEn
+          ? `Successfully loaded progress! Restored ${validated.length} tasks.`
+          : `โหลดค่าผลงานเรียบร้อย! กู้คืนสถานะเสร็จสิ้นทั้งหมด ${validated.length} งานจากคลาวด์`
+      );
+    } catch (err: any) {
+      setSheetsError(err.message || 'Failed to read data from Google Sheet. Make sure range is written and is valid.');
+    } finally {
+      setIsSyncing(false);
+    }
   };
 
   const total = checklistItems.length;
@@ -141,7 +327,8 @@ export default function ProgressTracker({ t }: ProgressTrackerProps) {
   return (
     <div id="progress" className="py-10 border-t border-white/10">
       <div className="rounded-3xl border border-white/10 bg-white/5 backdrop-blur-md p-6 sm:p-8 space-y-6 shadow-2xl">
-        {/* Progress Header and Progress Bar */}
+        
+        {/* Progress Header and Row controls */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <h3 className="text-2xl font-bold text-white flex items-center gap-2 font-display">
@@ -158,7 +345,7 @@ export default function ProgressTracker({ t }: ProgressTrackerProps) {
               <motion.div
                 initial={{ scale: 0.8, opacity: 0 }}
                 animate={{ scale: 1, opacity: 1 }}
-                className="flex items-center gap-1 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-3 py-1.5 rounded-full text-xs font-bold"
+                className="flex items-center gap-1 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-3 py-1.5 rounded-full text-xs font-bold animate-pulse"
               >
                 <Star size={13} fill="currentColor" />
                 <span>100% Configured</span>
@@ -244,6 +431,164 @@ export default function ProgressTracker({ t }: ProgressTrackerProps) {
               className="h-full bg-gradient-to-r from-indigo-500 via-purple-500 to-emerald-500 rounded-full"
             />
           </div>
+        </div>
+
+        {/* GOOGLE SHEETS INTEGRATION SYSTEM PANEL */}
+        <div className="rounded-2xl border border-indigo-500/15 bg-indigo-950/20 p-5 space-y-4">
+          <div className="flex items-start justify-between gap-4">
+            <div className="space-y-1">
+              <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                <Database className="text-indigo-400 shrink-0 animate-pulse" size={16} />
+                <span>{isEn ? 'Google Sheets Cloud Sync' : 'ระบบฝากข้อมูลใน Google Sheets Cloud'}</span>
+              </h4>
+              <p className="text-slate-400 text-xs leading-relaxed max-w-2xl">
+                {isEn 
+                  ? 'Connect your Google account and save or pull your progress. It synchronizes checklist states elegantly onto a live Spreadsheet.'
+                  : 'ประสานสเปรดชีต Google Sheets กับหน้าเว็บ เพื่อจัดตั้ง บันทึก และแบ่งปันข้อมูลแถบเช็คความสมบูรณ์แบบเรียลไทม์'}
+              </p>
+            </div>
+
+            {user && (
+              <button
+                onClick={handleGoogleSignOut}
+                title={isEn ? "Sign Out Google Sheets" : "ออกจากระบบ Google Sheets"}
+                className="flex items-center gap-1.5 px-2 py-1 text-[10px] uppercase font-bold tracking-tight text-red-400 hover:text-red-300 bg-red-500/10 hover:bg-red-500/15 border border-red-500/20 rounded-lg cursor-pointer transition-all duration-200"
+              >
+                <LogOut size={12} />
+                <span>{isEn ? 'Sign Out' : 'ออกบัญชี'}</span>
+              </button>
+            )}
+          </div>
+
+          <AnimatePresence>
+            {(sheetsSuccess || sheetsError) && (
+              <motion.div
+                initial={{ opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                className="text-xs"
+              >
+                {sheetsSuccess ? (
+                  <div className="p-3 bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 rounded-xl flex items-center gap-2 font-sans">
+                    <CheckCircle2 size={14} className="text-indigo-400 shrink-0" />
+                    <span>{sheetsSuccess}</span>
+                  </div>
+                ) : (
+                  <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-300 rounded-xl flex items-center gap-2 font-sans">
+                    <span className="text-red-400">⚠️</span>
+                    <span>{sheetsError}</span>
+                  </div>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {authLoading ? (
+            <div className="flex items-center gap-2 text-slate-500 text-xs py-2 font-mono">
+              <Loader2 className="animate-spin text-indigo-400" size={14} />
+              <span>Verifying Connection...</span>
+            </div>
+          ) : !user ? (
+            <div className="pt-1 select-none">
+              <button
+                onClick={handleGoogleSignIn}
+                className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl bg-white text-slate-900 duration-200 hover:bg-slate-100 font-semibold text-xs shadow-lg shadow-indigo-500/10 active:scale-95 cursor-pointer max-xs:w-full justify-center transition-all border border-transparent"
+              >
+                <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" className="w-4 h-4 shrink-0">
+                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
+                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
+                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
+                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
+                </svg>
+                <span>{isEn ? 'Sync via Google Sheets' : 'เชื่อมต่อผ่านบัญชี Google'}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid md:grid-cols-12 gap-4 items-end bg-slate-950/40 p-4 border border-white/5 rounded-xl">
+              {/* Account details */}
+              <div className="md:col-span-4 flex items-center gap-3">
+                {user.photoURL ? (
+                  <img src={user.photoURL} alt={user.displayName} referrerPolicy="no-referrer" className="w-10 h-10 rounded-full border border-indigo-500/30" />
+                ) : (
+                  <div className="w-10 h-10 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 flex items-center justify-center font-bold text-sm">
+                    {user.displayName?.charAt(0) || user.email?.charAt(0) || 'G'}
+                  </div>
+                )}
+                <div className="space-y-0.5 min-w-0">
+                  <p className="text-xs font-bold text-white truncate">{user.displayName || 'Google Account'}</p>
+                  <p className="text-[10px] text-slate-500 truncate">{user.email}</p>
+                </div>
+              </div>
+
+              {/* ID input and actions */}
+              <div className="md:col-span-8 space-y-3">
+                <div className="grid sm:grid-cols-12 gap-3 items-end">
+                  {/* Input field */}
+                  <div className="sm:col-span-7 space-y-1.5">
+                    <label htmlFor="sheets-id-field" className="text-[10px] font-mono text-slate-400 font-bold uppercase flex items-center gap-1">
+                      <Link2 size={10} className="text-indigo-400" />
+                      <span>{isEn ? 'Google Sheets ID' : 'รหัสไฟล์ Google Sheet'}</span>
+                    </label>
+                    <input
+                      id="sheets-id-field"
+                      type="text"
+                      value={spreadsheetId}
+                      onChange={(e) => handleSheetIdChange(e.target.value)}
+                      placeholder={isEn ? "Paste spreadsheet ID here..." : "วางไอดีสเปรดชีต..."}
+                      className="w-full bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/30 transition-all"
+                    />
+                  </div>
+
+                  {/* Operational buttons */}
+                  <div className="sm:col-span-5 flex gap-2 w-full">
+                    <button
+                      onClick={handleSyncToSheet}
+                      disabled={isSyncing || !spreadsheetId.trim()}
+                      className={`flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold bg-indigo-600 hover:bg-indigo-500 active:scale-95 disabled:scale-100 disabled:opacity-40 disabled:cursor-not-allowed duration-200 text-white rounded-xl transition-all shadow-md shadow-indigo-500/10 cursor-pointer`}
+                      title={isEn ? "Send progress updates up to the sheet" : "ส่งออกข้อมูลทับสเปรดชีต"}
+                    >
+                      {isSyncing ? (
+                        <Loader2 className="animate-spin" size={13} />
+                      ) : (
+                        <RefreshCw size={13} className="shrink-0" />
+                      )}
+                      <span>{isEn ? 'Push' : 'ส่งออกชีต'}</span>
+                    </button>
+
+                    <button
+                      onClick={handlePullFromSheet}
+                      disabled={isSyncing || !spreadsheetId.trim()}
+                      className={`flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 active:scale-95 disabled:scale-100 disabled:opacity-40 disabled:cursor-not-allowed duration-200 text-white rounded-xl transition-all shadow-md shadow-emerald-500/10 cursor-pointer`}
+                      title={isEn ? "Fetch sheet check values to restore local checklist" : "ดึงวิวิวัฒนาการจากชีต"}
+                    >
+                      {isSyncing ? (
+                        <Loader2 className="animate-spin" size={13} />
+                      ) : (
+                        <FileSpreadsheet size={13} className="shrink-0" />
+                      )}
+                      <span>{isEn ? 'Pull' : 'ดึงค่าฟื้น'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1 border-t border-white/5">
+                  <span className="text-[10px] text-slate-500 leading-relaxed max-w-[280px]">
+                    {isEn 
+                      ? "Spreadsheet ID is the key string in your Google Sheet URL" 
+                      : "สามารถมองหาไอดีโค้ดสเปรดชีตได้จาก URL หลักของหน้าวิวกูเกิลสเปรดชีต"}
+                  </span>
+                  
+                  <button
+                    onClick={handleCreateAndSync}
+                    disabled={isSyncing}
+                    className="flex items-center gap-1 text-[10px] font-bold text-indigo-400 hover:text-indigo-300 disabled:opacity-40 cursor-pointer select-none"
+                  >
+                    <span>✦ {isEn ? "Create New Sheet & Sync" : "กดสร้างชีตใหม่เพื่อ Sync ด่วน"}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Organized Checklist Board */}
